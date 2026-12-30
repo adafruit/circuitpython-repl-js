@@ -38,6 +38,7 @@ async function simulateBoard(t, execute, { rejectWritesAfterReset = false, ackno
     let raw = false;
     let running = false;
     let reset = false;
+    let reloads = 0;
     let code = "";
 
     const complete = async (stdout = "", stderr = "") => {
@@ -69,7 +70,10 @@ async function simulateBoard(t, execute, { rejectWritesAfterReset = false, ackno
                 if (!raw) await receive("\r\n>>> ");
                 break;
             case CTRL_D:
-                assert.ok(raw, "execution requires the raw REPL");
+                if (!raw) {
+                    reloads++;
+                    break;
+                }
                 running = true;
                 executions.push(Date.now());
                 if (acknowledge) await receive("OK");
@@ -88,7 +92,7 @@ async function simulateBoard(t, execute, { rejectWritesAfterReset = false, ackno
         running = false;
         await receive("\r\n>>> ");
     };
-    return { repl, writes, executions, complete, reconnect };
+    return { repl, writes, executions, complete, reconnect, reloads: () => reloads };
 }
 
 for (const { description, finishesLate } of [
@@ -147,6 +151,35 @@ test("the same REPL instance can run another command after the board reconnects"
     assert.equal(await withVirtualTime(t, repl.runCode(RESET_COMMAND)), "");
     await reconnect();
     assert.equal(await withVirtualTime(t, repl.runCode(RECOVERY_COMMAND)), "recovered\r\n");
+});
+
+test("a soft restart after a raw timeout reloads from the friendly prompt", async t => {
+    const { repl, writes, reloads } = await simulateBoard(t, async (code, { receive }) => {
+        assert.equal(code, LONG_COMMAND);
+        await receive("started\r\n");
+    });
+
+    assert.equal(await withVirtualTime(t, repl.runCode(LONG_COMMAND)), "started\r\n");
+    const restartStart = writes.length;
+    await withVirtualTime(t, repl.softRestart());
+    assert.deepEqual(writes.slice(restartStart), [CTRL_C, CTRL_B, CTRL_D]);
+    assert.equal(reloads(), 1);
+});
+
+test("a stalled raw mode write times out without resuming code when it eventually settles", async t => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+    const repl = new REPL();
+    const writes = [];
+    let releaseWrite;
+    repl.serialTransmit = data => {
+        writes.push(data);
+        return new Promise(resolve => { releaseWrite = resolve; });
+    };
+
+    await assert.rejects(withVirtualTime(t, repl.execRawMode(RECOVERY_COMMAND)), /Timed out waiting for the raw REPL prompt/);
+    releaseWrite();
+    await flushPromises();
+    assert.deepEqual(writes, [CTRL_A]);
 });
 
 for (const { description, rejectWritesAfterReset } of [

@@ -708,16 +708,26 @@ export class REPL {
         // input and prints another banner, which can obscure the next OK.
         this._serialInputBuffer.movePointer(this._serialInputBuffer.get().length);
         const prompt = mode === MODE_RAW ? REGEX_PROMPT_RAW_MODE : REGEX_PROMPT_NORMAL_MODE;
-        await this.serialTransmit(keySequence);
         const deadline = Date.now() + MODE_CHANGE_TIMEOUT;
-        while (!this._serialInputBuffer.readUntil(prompt)) {
-            if (Date.now() >= deadline) {
-                this._mode = null;
-                throw new Error("Timed out waiting for the " + modes[mode].toLowerCase() + " REPL prompt.");
+        const timeoutError = new Error("Timed out waiting for the " + modes[mode].toLowerCase() + " REPL prompt.");
+        let timer;
+        try {
+            const writeTimeout = new Promise((_, reject) => {
+                timer = setTimeout(() => reject(timeoutError), MODE_CHANGE_TIMEOUT);
+            });
+            await Promise.race([this.serialTransmit(keySequence), writeTimeout]);
+            while (!this._serialInputBuffer.readUntil(prompt)) {
+                const remaining = deadline - Date.now();
+                if (remaining <= 0) throw timeoutError;
+                await this._sleep(Math.min(PROMPT_CHECK_INTERVAL, remaining));
             }
-            await this._sleep(PROMPT_CHECK_INTERVAL);
+            this._mode = mode;
+        } catch (error) {
+            this._mode = null;
+            throw error;
+        } finally {
+            clearTimeout(timer);
         }
-        this._mode = mode;
     }
 
     // Raw mode allows code execution without echoing back to the terminal
@@ -854,6 +864,8 @@ export class REPL {
     }
 
     async softRestart() {
+        // Ctrl+D reloads code.py only at the friendly REPL prompt.
+        await this._exitRawMode({interrupt: true});
         await this.serialTransmit(CHAR_CTRL_D);
     }
 
