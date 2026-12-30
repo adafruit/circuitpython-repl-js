@@ -23,8 +23,9 @@ const CODE_EXECUTION_TIMEOUT = 15000;
 const CODE_INTERRUPT_TIMEOUT = 5000;
 const PROMPT_CHECK_INTERVAL = 50;
 const PARTIAL_TOKEN_TIMEOUT = 250;
+const MODE_CHANGE_TIMEOUT = 3000;
 
-const REGEX_PROMPT_RAW_MODE = /raw REPL; CTRL-B to exit/;
+const REGEX_PROMPT_RAW_MODE = /raw REPL; CTRL-B to exit\r?\n>/;
 const REGEX_PROMPT_NORMAL_MODE = />>> /;
 const REGEX_PRE_PROMPT = /Press any key to enter the REPL./;
 
@@ -413,6 +414,8 @@ export class REPL {
         this._promptCheckPointer = 0; // Used for looking at prompt output/control characters
         this._checkpointCount = 0;
         this._rawByteCount = 0;
+        this._timedOutRawCommand = false;
+        this._rawExitPromise = null;
         this._partialToken = "";
         this._partialTokenTimeoutId = null;
         this.terminalOutput = true;
@@ -589,8 +592,16 @@ export class REPL {
             // Keep a partial OK acknowledgement in the input buffer until the
             // second byte arrives. Serial receive boundaries may occur between
             // any two protocol bytes.
-            if (this._checkpointCount == 0 && this._serialInputBuffer.getRemainingByteCount() < 2) {
-                return;
+            if (this._checkpointCount == 0) {
+                const unread = this._serialInputBuffer.get().slice(this._serialInputBuffer.getPointerPosition());
+                if (unread.length < 2 || CHAR_TITLE_START.startsWith(unread)) return;
+                if (unread.startsWith(CHAR_TITLE_START)) {
+                    // Firmware status updates can arrive before OK or during
+                    // reboot. Consume only the complete out-of-band title.
+                    const end = unread.indexOf(CHAR_TITLE_END, CHAR_TITLE_START.length);
+                    if (end !== -1) this._serialInputBuffer.readExactly(end + CHAR_TITLE_END.length);
+                    return;
+                }
             }
 
             let bytes = this._serialInputBuffer.getRemainingBuffer();
@@ -606,11 +617,6 @@ export class REPL {
                             if (DEBUG) {
                                 console.log("Unexpected bytes encountered. " + bytes);
                             }
-                            return;
-                        } else if (bytes.slice(0, 4) == CHAR_TITLE_START) {
-                            // Device was reset, wait for prompt
-                            await this.serialTransmit(CHAR_CTRL_C);
-                            await this.getToPrompt();
                             return;
                         } else {
                             console.error("Unexpected output in raw mode: " + bytes);
@@ -629,8 +635,8 @@ export class REPL {
                                 // Error Output
                                 this._errorOutput += bytes.slice(0, 1);
                                 //console.log("Error: " + bytes.slice(0,1));
-                            } else if (this._checkpointCount >= 2) {
-                                // We're done
+                            } else if (this._checkpointCount >= 3 && bytes[0] === ">") {
+                                // Both output streams and the raw prompt have arrived.
                                 this._pythonCodeRunning = false;
                             }
                         }
@@ -678,67 +684,51 @@ export class REPL {
         return error;
     }
 
-    async _readUntil(value, timeout=5000) {
-        // Call readUntil in the SerialInputBuffer, but with a timeout wrapper
-        try {
-            await this._timeout(
-                async () => {
-                    while (!this._serialInputBuffer.readUntil(value)) {
-                        await this._sleep(100);
-                    }
-                }, timeout
-            );
-        } catch (error) {
-            return false;
-        }
-
-        return true;
-    }
-
     async _waitForCodeExecution(codeTimeoutMs=CODE_EXECUTION_TIMEOUT) {
         // Wait for the code to finish running, so we can capture the output
         if (DEBUG) {
             console.log("Waiting for code execution");
         }
-        if (codeTimeoutMs) {
-            try {
-                await this._timeout(
-                    async () => {
-                        while (this._pythonCodeRunning) {
-                            await this._checkCodeRunning();
-                            await this._sleep(100);
-                        }
-                    }, codeTimeoutMs
-                );
-            } catch (error) {
-                console.error("Code timed out.");
-            }
-        } else {
-            // Run without timeout
-            while (this._pythonCodeRunning) {
-                await this._sleep(100);
-            }
+        const deadline = codeTimeoutMs ? Date.now() + codeTimeoutMs : Infinity;
+        while (this._pythonCodeRunning) {
+            await this._checkCodeRunning();
+            if (!this._pythonCodeRunning) break;
+            const remaining = deadline - Date.now();
+            if (remaining <= 0) return false;
+            await this._sleep(Math.min(100, remaining));
         }
+        return true;
     }
 
-    async _waitForModeChange(mode, keySequence=null) {
+    async _waitForModeChange(mode, keySequence) {
         if (DEBUG) {
             console.log("Waiting for mode change from " + modes[this._mode] + " to " + modes[mode]);
         }
+        if (this._mode === mode) return;
+
+        // Watch only the reply to this control key. A second Ctrl+A resets raw
+        // input and prints another banner, which can obscure the next OK.
+        this._serialInputBuffer.movePointer(this._serialInputBuffer.get().length);
+        const prompt = mode === MODE_RAW ? REGEX_PROMPT_RAW_MODE : REGEX_PROMPT_NORMAL_MODE;
+        const deadline = Date.now() + MODE_CHANGE_TIMEOUT;
+        const timeoutError = new Error("Timed out waiting for the " + modes[mode].toLowerCase() + " REPL prompt.");
+        let timer;
         try {
-            await this._timeout(
-                async () => {
-                    while (this._mode != mode) {
-                        if (keySequence) {
-                            await this.serialTransmit(keySequence);
-                        }
-                        await this._detectCurrentMode();
-                        await this._sleep(250);
-                    }
-                }, 3000
-            );
+            const writeTimeout = new Promise((_, reject) => {
+                timer = setTimeout(() => reject(timeoutError), MODE_CHANGE_TIMEOUT);
+            });
+            await Promise.race([this.serialTransmit(keySequence), writeTimeout]);
+            while (!this._serialInputBuffer.readUntil(prompt)) {
+                const remaining = deadline - Date.now();
+                if (remaining <= 0) throw timeoutError;
+                await this._sleep(Math.min(PROMPT_CHECK_INTERVAL, remaining));
+            }
+            this._mode = mode;
         } catch (error) {
-            console.log("Awaiting mode change timed out.");
+            this._mode = null;
+            throw error;
+        } finally {
+            clearTimeout(timer);
         }
     }
 
@@ -748,18 +738,51 @@ export class REPL {
             if (DEBUG) {
                 console.log("Already in Raw Mode");
             }
-            await this._exitRawMode();
+            await this._exitRawMode({interrupt: true});
         }
         await this._waitForModeChange(MODE_RAW, CHAR_CTRL_A);
     }
 
-    async _exitRawMode() {
+    async _exitRawMode({interrupt = false} = {}) {
+        if (this._rawExitPromise) return this._rawExitPromise;
         if (this._mode != MODE_RAW) {
             return;
         }
 
+        this._timedOutRawCommand = false;
+        this._rawExitPromise = Promise.resolve().then(() => this._returnToNormalMode(interrupt));
+        try {
+            await this._rawExitPromise;
+        } finally {
+            this._rawExitPromise = null;
+        }
+    }
+
+    async _returnToNormalMode(interrupt) {
+        if (interrupt) {
+            const wasRunning = this._pythonCodeRunning;
+            if (wasRunning) await this._checkCodeRunning();
+            if (!wasRunning || this._pythonCodeRunning) await this.serialTransmit(CHAR_CTRL_C);
+            if (this._pythonCodeRunning) {
+                // Ctrl+B is a prompt command. Give Ctrl+C time to finish the
+                // previous raw response before trying to change modes.
+                await this._waitForCodeExecution(CODE_INTERRUPT_TIMEOUT);
+            }
+        }
+
         // Wait for >>> to be displayed
         await this._waitForModeChange(MODE_NORMAL, CHAR_CTRL_B);
+        this._pythonCodeRunning = false;
+    }
+
+    async _checkTimedOutRawCommand() {
+        if (!this._timedOutRawCommand || this._mode !== MODE_RAW) return;
+
+        await this._checkCodeRunning();
+        if (this._timedOutRawCommand && !this._pythonCodeRunning) {
+            // Serial input must keep flowing while the friendly prompt is pending.
+            this._exitRawMode().catch(error => console.warn("Could not exit raw REPL after timeout:", error));
+        }
     }
 
     async _processQueuedTokens() {
@@ -771,6 +794,7 @@ export class REPL {
             await this._processToken(this._tokenQueue.shift());
         }
         this._processing = false;
+        await this._checkTimedOutRawCommand();
     }
 
     // Handle Title setting and add to the serial input buffer
@@ -855,18 +879,24 @@ export class REPL {
     // Allows for supplied python code to be run on the device via the REPL in normal mode
     async runCode(code, codeTimeoutMs=CODE_EXECUTION_TIMEOUT, showOutput=false) {
         this.terminalOutput = DEBUG || showOutput;
-
-        await this.getToPrompt();
-        let result = await this.execRawMode(code + LINE_ENDING_LF, codeTimeoutMs);
-        this.terminalOutput = true;
-        return result;
+        try {
+            await this.getToPrompt();
+            return await this.execRawMode(code + LINE_ENDING_LF, codeTimeoutMs);
+        } finally {
+            this.terminalOutput = true;
+        }
     }
 
     async softRestart() {
+        // Ctrl+D reloads code.py only at the friendly REPL prompt.
+        await this._exitRawMode({interrupt: true});
         await this.serialTransmit(CHAR_CTRL_D);
     }
 
     async interruptCode() {
+        if (this._mode === MODE_RAW || this._rawExitPromise) {
+            return this._exitRawMode({interrupt: true});
+        }
         if (DEBUG) {
             console.log("Interrupting code");
         }
@@ -919,29 +949,36 @@ export class REPL {
         }
 
         // these will exit Raw Paste Mode or Raw mode if needed, otherwise they do nothing
-        await this._exitRawMode();
+        await this._exitRawMode({interrupt: true});
 
         // We use GetToPrompt to ensure we are at a known place before running code
         // This will get from Paste Mode or Running App to Normal Prompt
         await this.interruptCode();
     }
 
-    async execRawMode(code) {
+    async execRawMode(code, codeTimeoutMs=CODE_EXECUTION_TIMEOUT) {
         await this._enterRawMode();
-        if (this._readUntil(REGEX_PROMPT_RAW_MODE)) {
-            this._readUntil(">"); // Read until we get to the prompt
-        }
-
         await this.serialTransmit(code);
-        // Execute the code
-        await this.serialTransmit(CHAR_CTRL_D);
         this._checkpointCount = 0;
         this._rawByteCount = 0;
         this._pythonCodeRunning = true;
         this._codeOutput = '';
         this._errorOutput = '';
-        await this._waitForCodeExecution();
-
+        try {
+            await this.serialTransmit(CHAR_CTRL_D);
+            if (!await this._waitForCodeExecution(codeTimeoutMs)) {
+                // The command may still be running or it may have rebooted
+                // the device. Wait for a complete raw response before sending Ctrl+B.
+                const output = this._codeOutput;
+                this._timedOutRawCommand = true;
+                await this._checkTimedOutRawCommand();
+                console.warn("Stopped waiting for raw REPL output.");
+                return output;
+            }
+        } catch (error) {
+            this._pythonCodeRunning = false;
+            throw error;
+        }
         await this._exitRawMode();
         return this._codeOutput;
     }
