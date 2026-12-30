@@ -93,8 +93,6 @@ test("raw execution sends one Ctrl+A and waits for the complete prompt", async (
         assert.ok(promptChunks.length, "unexpected wait after the complete prompt");
         repl._serialInputBuffer.append(promptChunks.shift());
     };
-    repl._waitForCodeExecution = async () => repl._checkCodeRunning();
-
     assert.equal(await repl.execRawMode(code), "CLUE\r\n");
     assert.deepEqual(sent, ["\x01", code, "\x04", "\x02"]);
     assert.equal(repl._mode, MODE_NORMAL);
@@ -125,7 +123,6 @@ test("a missing raw prompt stops before code and leaves a subsequent retry usabl
         if (data === "\x04") repl._serialInputBuffer.append("OKCLUE\r\n\x04\x04>");
         if (data === "\x02") repl._serialInputBuffer.append("\r\n>>> ");
     };
-    repl._waitForCodeExecution = async () => repl._checkCodeRunning();
     assert.equal(await repl.runCode("print('CLUE')"), "CLUE\r\n");
     assert.deepEqual(sent, ["\x01", "\x01", "print('CLUE')\n", "\x04", "\x02"]);
 });
