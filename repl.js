@@ -414,6 +414,8 @@ export class REPL {
         this._promptCheckPointer = 0; // Used for looking at prompt output/control characters
         this._checkpointCount = 0;
         this._rawByteCount = 0;
+        this._timedOutRawCommand = false;
+        this._rawExitPromise = null;
         this._partialToken = "";
         this._partialTokenTimeoutId = null;
         this.terminalOutput = true;
@@ -633,8 +635,8 @@ export class REPL {
                                 // Error Output
                                 this._errorOutput += bytes.slice(0, 1);
                                 //console.log("Error: " + bytes.slice(0,1));
-                            } else if (this._checkpointCount >= 2) {
-                                // We're done
+                            } else if (this._checkpointCount >= 3 && bytes[0] === ">") {
+                                // Both output streams and the raw prompt have arrived.
                                 this._pythonCodeRunning = false;
                             }
                         }
@@ -742,10 +744,21 @@ export class REPL {
     }
 
     async _exitRawMode({interrupt = false} = {}) {
+        if (this._rawExitPromise) return this._rawExitPromise;
         if (this._mode != MODE_RAW) {
             return;
         }
 
+        this._timedOutRawCommand = false;
+        this._rawExitPromise = Promise.resolve().then(() => this._returnToNormalMode(interrupt));
+        try {
+            await this._rawExitPromise;
+        } finally {
+            this._rawExitPromise = null;
+        }
+    }
+
+    async _returnToNormalMode(interrupt) {
         if (interrupt) {
             const wasRunning = this._pythonCodeRunning;
             if (wasRunning) await this._checkCodeRunning();
@@ -762,6 +775,16 @@ export class REPL {
         this._pythonCodeRunning = false;
     }
 
+    async _checkTimedOutRawCommand() {
+        if (!this._timedOutRawCommand || this._mode !== MODE_RAW) return;
+
+        await this._checkCodeRunning();
+        if (this._timedOutRawCommand && !this._pythonCodeRunning) {
+            // Serial input must keep flowing while the friendly prompt is pending.
+            this._exitRawMode().catch(error => console.warn("Could not exit raw REPL after timeout:", error));
+        }
+    }
+
     async _processQueuedTokens() {
         if (this._processing) {
             return;
@@ -771,6 +794,7 @@ export class REPL {
             await this._processToken(this._tokenQueue.shift());
         }
         this._processing = false;
+        await this._checkTimedOutRawCommand();
     }
 
     // Handle Title setting and add to the serial input buffer
@@ -870,6 +894,9 @@ export class REPL {
     }
 
     async interruptCode() {
+        if (this._mode === MODE_RAW || this._rawExitPromise) {
+            return this._exitRawMode({interrupt: true});
+        }
         if (DEBUG) {
             console.log("Interrupting code");
         }
@@ -941,9 +968,12 @@ export class REPL {
             await this.serialTransmit(CHAR_CTRL_D);
             if (!await this._waitForCodeExecution(codeTimeoutMs)) {
                 // The command may still be running or it may have rebooted
-                // the device. Return what arrived before trying another key.
+                // the device. Wait for a complete raw response before sending Ctrl+B.
+                const output = this._codeOutput;
+                this._timedOutRawCommand = true;
+                await this._checkTimedOutRawCommand();
                 console.warn("Stopped waiting for raw REPL output.");
-                return this._codeOutput;
+                return output;
             }
         } catch (error) {
             this._pythonCodeRunning = false;

@@ -9,6 +9,7 @@ const CTRL_B = "\x02";
 const CTRL_C = "\x03";
 const CTRL_D = "\x04";
 const LONG_COMMAND = 'print("started")\nwhile True: pass';
+const LATE_COMMAND = 'import time\nprint("started")\ntime.sleep(20)\nprint("finished")';
 const RESET_COMMAND = 'import microcontroller\nprint("rebooting")\nmicrocontroller.reset()';
 const RECOVERY_COMMAND = 'print("recovered")';
 const POLL_MS = 50;
@@ -41,9 +42,15 @@ async function simulateBoard(t, execute, { rejectWritesAfterReset = false, ackno
     let reloads = 0;
     let code = "";
 
-    const complete = async (stdout = "", stderr = "") => {
+    const complete = async (stdout = "", stderr = "", { promptDelay = 0 } = {}) => {
+        let response = `${stdout}${CTRL_D}${stderr}${CTRL_D}`;
+        if (promptDelay) {
+            await receive(response);
+            await new Promise(resolve => setTimeout(resolve, promptDelay));
+            response = "";
+        }
         running = false;
-        await receive(`${stdout}${CTRL_D}${stderr}${CTRL_D}>`);
+        await receive(`${response}>`);
     };
 
     repl.serialTransmit = async data => {
@@ -92,7 +99,7 @@ async function simulateBoard(t, execute, { rejectWritesAfterReset = false, ackno
         running = false;
         await receive("\r\n>>> ");
     };
-    return { repl, writes, executions, complete, reconnect, reloads: () => reloads };
+    return { repl, writes, executions, complete, reconnect, isRaw: () => raw, reloads: () => reloads };
 }
 
 for (const { description, finishesLate } of [
@@ -164,6 +171,52 @@ test("a soft restart after a raw timeout reloads from the friendly prompt", asyn
     await withVirtualTime(t, repl.softRestart());
     assert.deepEqual(writes.slice(restartStart), [CTRL_C, CTRL_B, CTRL_D]);
     assert.equal(reloads(), 1);
+});
+
+test("stopping a timed-out command restores the friendly prompt without rebooting", async t => {
+    const { repl, writes, isRaw, reloads } = await simulateBoard(t, async (code, { receive }) => {
+        assert.equal(code, LONG_COMMAND);
+        await receive("started\r\n");
+    });
+
+    assert.equal(await withVirtualTime(t, repl.runCode(LONG_COMMAND)), "started\r\n");
+    assert.equal(isRaw(), true);
+    const interruptStart = writes.length;
+
+    await withVirtualTime(t, repl.interruptCode());
+    assert.equal(isRaw(), false);
+    assert.deepEqual(writes.slice(interruptStart, interruptStart + 2), [CTRL_C, CTRL_B]);
+
+    await withVirtualTime(t, repl.interruptCode());
+    assert.equal(isRaw(), false);
+    assert.equal(reloads(), 0);
+});
+
+test("a timed-out command that finishes on its own restores the friendly prompt", async t => {
+    const { repl, writes, executions, isRaw } = await simulateBoard(t, async (code, { complete, receive }) => {
+        assert.equal(code, LATE_COMMAND);
+        await receive("started\r\n");
+        setTimeout(() => void complete("finished\r\n", "", { promptDelay: POLL_MS }), 20000);
+    });
+
+    assert.equal(await withVirtualTime(t, repl.runCode(LATE_COMMAND)), "started\r\n");
+    assert.equal(isRaw(), true);
+    assert.equal(Date.now() - executions[0], CODE_TIMEOUT_MS);
+    const timeoutWrites = writes.length;
+
+    t.mock.timers.tick(20000 - CODE_TIMEOUT_MS - 1);
+    await flushPromises();
+    assert.equal(writes.length, timeoutWrites);
+
+    t.mock.timers.tick(1);
+    await flushPromises();
+    assert.equal(isRaw(), true);
+    assert.equal(writes.length, timeoutWrites);
+
+    t.mock.timers.tick(POLL_MS);
+    await flushPromises();
+    assert.equal(isRaw(), false);
+    assert.deepEqual(writes.slice(timeoutWrites), [CTRL_B]);
 });
 
 test("a stalled raw mode write times out without resuming code when it eventually settles", async t => {
